@@ -90,6 +90,8 @@ add_executable(RegFileViewer WIN32
     src/gui/filterpopup.h
     src/gui/infopanel.cpp
     src/gui/infopanel.h
+    src/gui/rowdetaildialog.cpp
+    src/gui/rowdetaildialog.h
     ${RFV_WIN_RC}
 )
 target_link_libraries(RegFileViewer PRIVATE rfv_core Qt5::Widgets)

@@ -69,6 +69,16 @@ DataTable::DataTable(QWidget* parent)
             selectRow(index.row());
     });
 
+    // 右键冻结区的序号 -> 请求“查看行详情”等菜单
+    m_frozenView->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_frozenView, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) {
+        const QModelIndex index = m_frozenView->indexAt(pos);
+        if (index.isValid())
+            emit serialContextMenuRequested(m_frozenView->viewport()->mapToGlobal(pos),
+                                            index.row());
+    });
+
     // 冻结区列宽变化（用户在冻结区表头拖拽）后同步主视图第 1 列
     connect(m_frozenView->horizontalHeader(), &QHeaderView::sectionResized, this,
             [this](int logicalIndex, int, int newSize) {

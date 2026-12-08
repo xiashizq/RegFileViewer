@@ -78,6 +78,8 @@ private:
     void selectAll();
     void showCellInfo(const QModelIndex& index);
     void showTableContextMenu(const QPoint& position);
+    void showSerialContextMenu(const QPoint& pos, int row);
+    void showRowDetail(int documentRow, int serialNumber);
     void duplicateSelectedRows();
     void deleteSelectedRows();
     void addBlankRow();

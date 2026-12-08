@@ -21,6 +21,10 @@ public:
     void setFilterHeader(FilterHeaderView* header);
     FilterHeaderView* filterHeader() const { return m_filterHeader; }
 
+signals:
+    /// 右键冻结区（序号列）请求上下文菜单，row 为视图行号，pos 为全局坐标
+    void serialContextMenuRequested(const QPoint& pos, int row);
+
 protected:
     void scrollContentsBy(int dx, int dy) override;
     void resizeEvent(QResizeEvent* event) override;

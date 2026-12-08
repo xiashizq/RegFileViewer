@@ -6,6 +6,7 @@
 #include "gui/filetyperefdialog.h"
 #include "gui/filterheader.h"
 #include "gui/infopanel.h"
+#include "gui/rowdetaildialog.h"
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -433,6 +434,9 @@ void MainWindow::buildUi()
 
     connect(m_table, &QTableView::customContextMenuRequested,
             this, &MainWindow::showTableContextMenu);
+    // 右键左侧冻结的序号列 -> “查看行详情”
+    connect(m_table, &DataTable::serialContextMenuRequested,
+            this, &MainWindow::showSerialContextMenu);
     connect(m_table, &QTableView::clicked, this, [this](const QModelIndex& index) {
         if (index.isValid() && index.column() == 0)
             m_table->selectRow(index.row());
@@ -1940,7 +1944,36 @@ void MainWindow::resetFilterForRowEdit()
     m_model->setFilter(QString(), false);
     m_model->clearColumnFilters();
     updateCounts();
-}void MainWindow::showCellInfo(const QModelIndex& index)
+}void MainWindow::showSerialContextMenu(const QPoint& pos, int row)
+{
+    if (row < 0 || row >= m_model->rowCount())
+        return;
+
+    // 右键的行同步为主视图选中行，便于之后的行操作
+    m_table->selectRow(row);
+
+    const int documentRow = m_model->visibleRows().value(row, -1);
+    if (documentRow < 0)
+        return;
+
+    QMenu menu(this);
+    QAction* detailAction = menu.addAction(QStringLiteral("查看行详情"));
+
+    QAction* chosen = menu.exec(pos);
+    if (chosen == detailAction)
+        showRowDetail(documentRow, row + 1);
+}
+
+void MainWindow::showRowDetail(int documentRow, int serialNumber)
+{
+    if (!m_model->document())
+        return;
+
+    RowDetailDialog dialog(m_model, documentRow, serialNumber, this);
+    dialog.exec();
+}
+
+void MainWindow::showCellInfo(const QModelIndex& index)
 {
     const Document* doc = m_model->document();
     if (!doc || !index.isValid())
