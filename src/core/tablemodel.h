@@ -41,7 +41,10 @@ public:
     ColumnFilter columnFilter(int dataColumn) const;
     bool hasColumnFilters() const;
 
-    /// 该列所有数据行的去重显示值（含字典翻译，排序后返回，供表头筛选弹窗使用）
+    /// 该列在“当前显示行”范围内的去重显示值（含字典翻译，排序后返回，
+    /// 供表头筛选弹窗使用）。只统计通过全文筛选与其他列筛选的行，
+    /// 本列自身的筛选除外——这样筛选后打开其他列的弹窗，
+    /// 列表中只会出现当前可见数据里存在的值。
     QStringList distinctDisplayValues(int dataColumn) const;
 
     /// 单元格的显示文本（与 data() 的 DisplayRole 一致，含字典翻译）
@@ -129,7 +132,8 @@ private:
     QString metadataTargetPath(const QString& path) const;
     QString renameForMetadata(const QString& writtenPath) const;
     QString fieldHeaderText(const FieldDefinition& field) const;
-    bool columnsMatched(int documentRow) const;
+    bool columnsMatched(int documentRow, int skipColumn = -1) const;
+    bool textFilterMatched(int documentRow) const;
     bool applyFieldEdit(QByteArray& row, int fieldIndex, const QString& value,
                         QString* error) const;
     void shiftRowKeys(int insertAt, int count);

@@ -75,9 +75,24 @@ public:
     static bool parse(const QString& path, const InterfaceDefinition& definition,
                       Document& document, QString* error = nullptr);
 
-    /// 解析“元数据行 + 表头行 + 竖线分隔数据行”的内部清算文件。
+    /// 兼容旧接口：按竖线自动识别“元数据行 + 表头 + 数据行”的内部清算文件。
     static bool parseDelimited(const QString& path, Document& document,
                                QString* error = nullptr);
+
+    /// 解析分隔符文本文件（内部清算、产品导出、.data、CSV 等）。
+    /// delimiter：单个分隔符字符。headerRow：表头所在行（1 开始），
+    /// 0 或负数表示无表头，列名自动为“字段1、字段2…”，列数取数据区最大列数。
+    /// dataBeginRow：数据起始行（1 开始），小于等于表头行时自动取表头行+1。
+    /// 数据区从该行起的每个非空行都是数据行：列数多于表头时截断并提示，
+    /// 列数不足时缺失列显示为空。
+    static bool parseDelimited(const QString& path, const QString& delimiter,
+                               int headerRow, int dataBeginRow,
+                               Document& document, QString* error = nullptr);
+
+    /// 兼容旧接口：自动识别表头；presetHeader 为 true 时无表头（字段N）。
+    static bool parseDelimited(const QString& path, const QString& delimiter,
+                               Document& document, QString* error = nullptr,
+                               bool presetHeader = false);
 
     static QByteArray readAllBytes(const QString& path, qint64 maxBytes = -1);
 };

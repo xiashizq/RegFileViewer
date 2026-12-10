@@ -664,6 +664,374 @@ int main(int argc, char* argv[])
         printf("[ OK ] parseDelimited：列数多于表头时输出诊断提示\n");
     }
 
+    // 回归检查：用户手动指定分隔符的通用文本文件（逗号 / Tab / 表头回退 / 报错）
+    {
+        const QDir scratch(QDir::tempPath() + QStringLiteral("/rfv_selftest"));
+        if (!scratch.exists() && !scratch.mkpath(QStringLiteral(".")))
+            return 2;
+        bool allOk = true;
+
+        // 1) 逗号分隔：元数据行 + 表头 + 数据行
+        const QString commaPath = scratch.filePath(QStringLiteral("_delimiter_comma.csv"));
+        {
+            QFile file(commaPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建逗号分隔测试文件\n");
+                return 2;
+            }
+            file.write(QStringLiteral(
+                    "导出说明,内部测试数据\n"
+                    "序号,产品名称,金额\n"
+                    "1,产品A,100\n"
+                    "2,产品B,200\n")
+                    .toUtf8());
+        }
+        rfv::Document document;
+        QString error;
+        if (!rfv::FileParser::parseDelimited(commaPath, QStringLiteral(","), document, &error)) {
+            printf("[FAIL] 逗号分隔文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            if (document.definition.delimiter != QStringLiteral(",")
+                    || document.rowCount() != 2
+                    || document.definition.fields.size() != 3
+                    || document.value(0, 1) != QStringLiteral("产品A")
+                    || document.sourceLineText(1) != QStringLiteral("2,产品B,200")) {
+                printf("[FAIL] 逗号分隔文件解析结果不正确（行=%d 列=%d 分隔符=%s）\n",
+                       document.rowCount(), document.definition.fields.size(),
+                       qUtf8Printable(document.definition.delimiter));
+                allOk = false;
+            }
+        }
+        QFile::remove(commaPath);
+
+        // 2) 无元数据行、表头全为数字：宽松表头回退应识别第一行为表头
+        const QString numericPath = scratch.filePath(QStringLiteral("_delimiter_numeric.csv"));
+        {
+            QFile file(numericPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建数字表头测试文件\n");
+                return 2;
+            }
+            file.write(QByteArray("01,02,03\n1,2,3\n"));
+        }
+        rfv::Document numericDoc;
+        if (!rfv::FileParser::parseDelimited(numericPath, QStringLiteral(","), numericDoc, &error)) {
+            printf("[FAIL] 数字表头文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else if (numericDoc.rowCount() != 1
+                   || numericDoc.definition.fields.size() != 3
+                   || numericDoc.value(0, 2) != QStringLiteral("3")) {
+            printf("[FAIL] 数字表头文件解析结果不正确（行=%d 列=%d）\n",
+                   numericDoc.rowCount(), numericDoc.definition.fields.size());
+            allOk = false;
+        }
+        QFile::remove(numericPath);
+
+        // 3) Tab 分隔
+        const QString tabPath = scratch.filePath(QStringLiteral("_delimiter_tab.csv"));
+        {
+            QFile file(tabPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建 Tab 分隔测试文件\n");
+                return 2;
+            }
+            file.write(QByteArray("\xE5\xBA\x8F\xE5\x8F\xB7\t\xE5\x90\x8D\xE7\xA7\xB0\n"
+                                  "1\t\xE5\xBC\xA0\xE4\xB8\x89\n2\t\xE6\x9D\x8E\xE5\x9B\x9B\n"));
+        }
+        rfv::Document tabDoc;
+        if (!rfv::FileParser::parseDelimited(tabPath, QStringLiteral("\t"), tabDoc, &error)) {
+            printf("[FAIL] Tab 分隔文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else if (tabDoc.rowCount() != 2
+                   || tabDoc.value(0, 1) != QString::fromUtf8("\xE5\xBC\xA0\xE4\xB8\x89")) {
+            printf("[FAIL] Tab 分隔文件解析结果不正确\n");
+            allOk = false;
+        }
+        QFile::remove(tabPath);
+
+        // 4) 文件不包含指定分隔符时应报错
+        const QString plainPath = scratch.filePath(QStringLiteral("_delimiter_plain.csv"));
+        {
+            QFile file(plainPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建无分隔符测试文件\n");
+                return 2;
+            }
+            file.write(QByteArray("plain text line\n"));
+        }
+        rfv::Document plainDoc;
+        if (rfv::FileParser::parseDelimited(plainPath, QStringLiteral(","), plainDoc, &error)) {
+            printf("[FAIL] 不含指定分隔符的文件不应解析成功\n");
+            allOk = false;
+        }
+        QFile::remove(plainPath);
+
+        // 5) 无表头模式：第一行就是数据，列名自动为“字段N”，列数取最大值
+        const QString noHeaderPath = scratch.filePath(QStringLiteral("_delimiter_noheader.csv"));
+        {
+            QFile file(noHeaderPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建无表头测试文件\n");
+                return 2;
+            }
+            file.write(QByteArray("1,\xE5\xBC\xA0\xE4\xB8\x89,100,ok\n"
+                                  "2,\xE6\x9D\x8E\xE5\x9B\x9B,200\n"));
+        }
+        rfv::Document noHeaderDoc;
+        if (!rfv::FileParser::parseDelimited(noHeaderPath, QStringLiteral(","),
+                                             noHeaderDoc, &error, true)) {
+            printf("[FAIL] 无表头文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            if (noHeaderDoc.rowCount() != 2
+                    || noHeaderDoc.definition.fields.size() != 4
+                    || noHeaderDoc.definition.fields.at(0).nameCn != QStringLiteral("字段1")
+                    || noHeaderDoc.definition.fields.at(3).nameCn != QStringLiteral("字段4")
+                    || noHeaderDoc.value(0, 0) != QStringLiteral("1")
+                    || !noHeaderDoc.value(1, 3).isEmpty()) {
+                printf("[FAIL] 无表头文件解析结果不正确（行=%d 列=%d）\n",
+                       noHeaderDoc.rowCount(), noHeaderDoc.definition.fields.size());
+                allOk = false;
+            }
+        }
+        QFile::remove(noHeaderPath);
+
+        // 5b) 兜底表头不能盲目取第一行：纯数字控制行（如“0||1|8|0|0”）
+        //     不符合表头特征时应跳过，选第一行含文本列的行作表头，
+        //     第一行保留为元数据行（不丢内容）
+        const QString controlPath = scratch.filePath(QStringLiteral("_delimiter_control.txt"));
+        {
+            QFile file(controlPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建控制行测试文件\n");
+                return 2;
+            }
+            // 严格规则必然失败：表头候选“编号|100”的文本列少于数据行
+            file.write(QByteArray("0||1|8|0|0\n"
+                                  "\xE7\xBC\x96\xE5\x8F\xB7|100\n"
+                                  "\xE7\x94\xB2\xE6\x96\x87\xE6\x9C\xAC|\xE4\xB9\xB1\xE6\x96\x87\xE6\x9C\xAC\n"));
+        }
+        rfv::Document controlDoc;
+        if (!rfv::FileParser::parseDelimited(controlPath, QStringLiteral("|"),
+                                             controlDoc, &error)) {
+            printf("[FAIL] 控制行文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            if (controlDoc.preambleLines.size() != 1
+                    || controlDoc.preambleLines.at(0) != QStringLiteral("0||1|8|0|0")
+                    || controlDoc.definition.fields.size() != 2
+                    || controlDoc.definition.fields.at(0).nameCn != QStringLiteral("编号")
+                    || controlDoc.rowCount() != 1
+                    || controlDoc.value(0, 0) != QString::fromUtf8("\xE7\x94\xB2\xE6\x96\x87\xE6\x9C\xAC")) {
+                printf("[FAIL] 控制行文件解析结果不正确（前置行=%d 列=%d）\n",
+                       controlDoc.preambleLines.size(),
+                       controlDoc.definition.fields.size());
+                allOk = false;
+            }
+        }
+        QFile::remove(controlPath);
+
+        // 5c) 表头在第一行、表头后跟列数不同的汇总行：第一行应被识别为表头
+        const QString summaryPath = scratch.filePath(QStringLiteral("_delimiter_summary.txt"));
+        {
+            QFile file(summaryPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建汇总行测试文件\n");
+                return 2;
+            }
+            file.write(QStringLiteral(
+                    "序号|名称|金额\n"
+                    "共 2 笔\n"
+                    "1|张三|100\n"
+                    "2|李四|200\n")
+                    .toUtf8());
+        }
+        rfv::Document summaryDoc;
+        if (!rfv::FileParser::parseDelimited(summaryPath, QStringLiteral("|"),
+                                             summaryDoc, &error)) {
+            printf("[FAIL] 表头汇总行文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            // 简化规则：数据区（表头下一行起）每个非空行都读取，
+            // “共 2 笔”汇总行也会成为一行数据（可用数据起始行跳过）
+            if (summaryDoc.preambleLines.size() != 0
+                    || summaryDoc.definition.fields.size() != 3
+                    || summaryDoc.definition.fields.at(0).nameCn != QStringLiteral("序号")
+                    || summaryDoc.rowCount() != 3
+                    || summaryDoc.value(1, 1) != QStringLiteral("张三")) {
+                printf("[FAIL] 表头汇总行文件解析结果不正确（前置行=%d 列=%d 行=%d）\n",
+                       summaryDoc.preambleLines.size(),
+                       summaryDoc.definition.fields.size(),
+                       summaryDoc.rowCount());
+                allOk = false;
+            }
+        }
+        QFile::remove(summaryPath);
+
+        // 5c-2) 显式指定表头行/数据起始行：跳过表头后的汇总行
+        {
+            QFile file(summaryPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建汇总行测试文件\n");
+                return 2;
+            }
+            file.write(QStringLiteral(
+                    "序号|名称|金额\n"
+                    "共 2 笔\n"
+                    "1|张三|100\n"
+                    "2|李四|200\n")
+                    .toUtf8());
+        }
+        rfv::Document skipDoc;
+        if (!rfv::FileParser::parseDelimited(summaryPath, QStringLiteral("|"),
+                                             1, 3, skipDoc, &error)) {
+            printf("[FAIL] 显式行号解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            if (skipDoc.rowCount() != 2
+                    || skipDoc.value(0, 1) != QStringLiteral("张三")
+                    || skipDoc.value(1, 0) != QStringLiteral("2")) {
+                printf("[FAIL] 显式行号解析结果不正确（行=%d）\n", skipDoc.rowCount());
+                allOk = false;
+            }
+        }
+        QFile::remove(summaryPath);
+
+        // 5d) 两行完全相同的表头：第二行不作为数据，且有诊断提示
+        const QString dupHeaderPath = scratch.filePath(QStringLiteral("_delimiter_dupheader.txt"));
+        {
+            QFile file(dupHeaderPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建重复表头测试文件\n");
+                return 2;
+            }
+            file.write(QStringLiteral(
+                    "序号|名称\n"
+                    "序号|名称\n"
+                    "1|张三\n")
+                    .toUtf8());
+        }
+        rfv::Document dupHeaderDoc;
+        if (!rfv::FileParser::parseDelimited(dupHeaderPath, QStringLiteral("|"),
+                                             dupHeaderDoc, &error)) {
+            printf("[FAIL] 重复表头文件解析失败：%s\n", qUtf8Printable(error));
+            allOk = false;
+        } else {
+            bool dupWarned = false;
+            for (const QString& warning : dupHeaderDoc.warnings) {
+                if (warning.contains(QStringLiteral("重复表头")))
+                    dupWarned = true;
+            }
+            if (dupHeaderDoc.rowCount() != 1
+                    || dupHeaderDoc.value(0, 0) != QStringLiteral("1")
+                    || !dupWarned) {
+                printf("[FAIL] 重复表头文件解析结果不正确（行=%d 提示=%d）\n",
+                       dupHeaderDoc.rowCount(), dupHeaderDoc.warnings.size());
+                allOk = false;
+            }
+        }
+        QFile::remove(dupHeaderPath);
+
+        // 6) 无表头文件的保存回写：不应产生多余的空行，行内容保持不变
+        {
+            rfv::TableModel model;
+            model.setDocument(noHeaderDoc);
+            const QString savedPath = scratch.filePath(QStringLiteral("_delimiter_noheader_saved.csv"));
+            QString saveError;
+            if (!model.saveToFile(savedPath, &saveError)) {
+                printf("[FAIL] 无表头文件保存失败：%s\n", qUtf8Printable(saveError));
+                allOk = false;
+            } else {
+                const QString savedText = QString::fromUtf8(
+                            rfv::FileParser::readAllBytes(savedPath));
+                if (savedText.contains(QStringLiteral("\r\n\r\n"))
+                        || savedText.contains(QStringLiteral("\n\n"))) {
+                    printf("[FAIL] 无表头文件保存后出现多余空行\n");
+                    allOk = false;
+                }
+                rfv::Document reloaded;
+                if (!rfv::FileParser::parseDelimited(savedPath, QStringLiteral(","),
+                                                     reloaded, &error, true)
+                        || reloaded.rowCount() != 2
+                        || reloaded.value(0, 2) != QStringLiteral("100")
+                        || !reloaded.value(1, 3).isEmpty()) {
+                    printf("[FAIL] 无表头文件保存后重新解析结果不正确\n");
+                    allOk = false;
+                }
+            }
+            QFile::remove(savedPath);
+        }
+
+        if (allOk)
+            printf("[ OK ] parseDelimited：支持用户指定分隔符（逗号 / Tab）、表头回退与无表头模式\n");
+        else
+            return 2;
+    }
+
+    // 回归检查：列筛选弹窗的值列表只来源于当前显示行
+    //（其他列的筛选生效，本列自身的筛选除外）
+    {
+        const QDir scratch(QDir::tempPath() + QStringLiteral("/rfv_selftest"));
+        if (!scratch.exists() && !scratch.mkpath(QStringLiteral(".")))
+            return 2;
+        const QString colPath = scratch.filePath(QStringLiteral("_columnfilter.txt"));
+        {
+            QFile file(colPath);
+            if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                printf("[FAIL] 无法创建列筛选测试文件\n");
+                return 2;
+            }
+            file.write(QStringLiteral(
+                    "序号|类别|金额\n"
+                    "1|基金|100\n"
+                    "2|股票|200\n"
+                    "3|基金|300\n")
+                    .toUtf8());
+        }
+        rfv::Document colDoc;
+        QString colError;
+        if (!rfv::FileParser::parseDelimited(colPath, colDoc, &colError)) {
+            printf("[FAIL] 列筛选测试文件解析失败：%s\n", qUtf8Printable(colError));
+            return 2;
+        }
+
+        rfv::TableModel colModel;
+        colModel.setDocument(colDoc);
+
+        // 未筛选时金额列应列出全部 3 个值
+        const QStringList allValues = colModel.distinctDisplayValues(2);
+        if (allValues.size() != 3) {
+            printf("[FAIL] 未筛选时值列表数量不正确：%d\n", allValues.size());
+            return 2;
+        }
+
+        // 筛选“类别=基金”后：序号列/金额列的值只能来自显示行（1、3 两行）
+        rfv::ColumnFilter fundFilter;
+        fundFilter.filterByValues = true;
+        fundFilter.values = QSet<QString>{ QStringLiteral("基金") };
+        colModel.setColumnFilter(1, fundFilter);
+
+        const QStringList serialValues = colModel.distinctDisplayValues(0);
+        const QStringList categoryValues = colModel.distinctDisplayValues(1);
+        const QStringList amountValues = colModel.distinctDisplayValues(2);
+
+        bool ok = serialValues == QStringList{ QStringLiteral("1"), QStringLiteral("3") }
+                  && categoryValues == QStringList{ QStringLiteral("基金"),
+                                                    QStringLiteral("股票") }
+                  && amountValues == QStringList{ QStringLiteral("100"),
+                                                  QStringLiteral("300") };
+        if (!ok) {
+            printf("[FAIL] 筛选后值列表不正确（序号=%s 类别=%s 金额=%s）\n",
+                   qUtf8Printable(serialValues.join(QStringLiteral(","))),
+                   qUtf8Printable(categoryValues.join(QStringLiteral(","))),
+                   qUtf8Printable(amountValues.join(QStringLiteral(","))));
+            return 2;
+        }
+        QFile::remove(colPath);
+        printf("[ OK ] distinctDisplayValues：值列表只来源于当前显示行\n");
+    }
+
     printf("conf     : %s\n", qUtf8Printable(confDir));
     printf("OFD 方案 : %d\n", int(repository.ofdDefinitions().size()));
     printf("定长方案 : %d\n\n", int(repository.fixedDefinitions().size()));

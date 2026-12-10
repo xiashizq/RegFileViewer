@@ -831,13 +831,15 @@ void TableModel::setTranslateDictionary(bool enabled)
 }
 
 /// 该行是否同时满足所有非空的列筛选条件（与全文筛选叠加）
-bool TableModel::columnsMatched(int documentRow) const
+bool TableModel::columnsMatched(int documentRow, int skipColumn) const
 {
     if (!m_hasDocument)
         return true;
 
     const int columns = qMin(dataColumnCount(), m_columnFilters.size());
     for (int column = 0; column < columns; ++column) {
+        if (column == skipColumn)
+            continue;  // 打开该列的筛选弹窗时忽略其自身条件，便于重新勾选
         const ColumnFilter& filter = m_columnFilters.at(column);
         if (filter.text.isEmpty() && !filter.filterByValues)
             continue;
@@ -914,9 +916,16 @@ QStringList TableModel::distinctDisplayValues(int dataColumn) const
     if (!m_hasDocument || dataColumn < 0 || dataColumn >= dataColumnCount())
         return QStringList();
 
+    // 只统计“当前显示行”的去重值：全文筛选与其他列的筛选都生效，
+    // 本列自身的筛选除外（便于在弹窗中重新勾选）
     QSet<QString> values;
-    for (int row = 0; row < m_document.rowCount(); ++row)
+    for (int row = 0; row < m_document.rowCount(); ++row) {
+        if (!textFilterMatched(row))
+            continue;
+        if (!columnsMatched(row, dataColumn))
+            continue;
         values.insert(displayValue(row, dataColumn));
+    }
 
     QStringList list = QStringList::fromSet(values);
     std::sort(list.begin(), list.end());
@@ -950,52 +959,10 @@ void TableModel::rebuildVisibleRows()
     }
 
     const int totalRows = m_document.rowCount();
-    const int columns = dataColumnCount();
-    const QString filter = m_filterText.trimmed();
-
-    QRegularExpression regex;
-    bool useRegex = false;
-    if (!filter.isEmpty() && m_filterRegex) {
-        regex.setPattern(filter);
-        regex.setPatternOptions(QRegularExpression::CaseInsensitiveOption);
-        useRegex = regex.isValid();
-    }
 
     visible.reserve(totalRows);
     for (int row = 0; row < totalRows; ++row) {
-        bool matched = true;
-
-        if (!filter.isEmpty()) {
-            matched = false;
-            if (useRegex) {
-                const QString line = m_document.sourceLineText(row);
-                matched = regex.match(line).hasMatch();
-                if (!matched) {
-                    for (int column = 0; column < columns && !matched; ++column) {
-                        matched = regex.match(cellValue(row, column)).hasMatch();
-                        if (!matched && m_translate) {
-                            const QString meaning = translatedValue(row, column);
-                            matched = !meaning.isEmpty() && regex.match(meaning).hasMatch();
-                        }
-                    }
-                }
-            } else {
-                for (int column = 0; column < columns; ++column) {
-                    if (cellValue(row, column).contains(filter, Qt::CaseInsensitive)) {
-                        matched = true;
-                        break;
-                    }
-                    if (m_translate) {
-                        const QString meaning = translatedValue(row, column);
-                        if (!meaning.isEmpty()
-                            && meaning.contains(filter, Qt::CaseInsensitive)) {
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        bool matched = textFilterMatched(row);
 
         // 列筛选（表头输入框）：各列条件之间取与，与全文筛选叠加
         if (matched)
@@ -1008,6 +975,53 @@ void TableModel::rebuildVisibleRows()
     beginResetModel();
     m_visible = std::move(visible);
     endResetModel();
+}
+
+bool TableModel::textFilterMatched(int documentRow) const
+{
+    if (!m_hasDocument)
+        return true;
+
+    const QString filter = m_filterText.trimmed();
+    if (filter.isEmpty())
+        return true;
+
+    const int columns = dataColumnCount();
+
+    QRegularExpression regex;
+    bool useRegex = false;
+    if (m_filterRegex) {
+        regex.setPattern(filter);
+        regex.setPatternOptions(QRegularExpression::CaseInsensitiveOption);
+        useRegex = regex.isValid();
+    }
+
+    if (useRegex) {
+        const QString line = m_document.sourceLineText(documentRow);
+        if (regex.match(line).hasMatch())
+            return true;
+        for (int column = 0; column < columns; ++column) {
+            if (regex.match(cellValue(documentRow, column)).hasMatch())
+                return true;
+            if (m_translate) {
+                const QString meaning = translatedValue(documentRow, column);
+                if (!meaning.isEmpty() && regex.match(meaning).hasMatch())
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    for (int column = 0; column < columns; ++column) {
+        if (cellValue(documentRow, column).contains(filter, Qt::CaseInsensitive))
+            return true;
+        if (m_translate) {
+            const QString meaning = translatedValue(documentRow, column);
+            if (!meaning.isEmpty() && meaning.contains(filter, Qt::CaseInsensitive))
+                return true;
+        }
+    }
+    return false;
 }
 
 bool TableModel::applyFieldEdit(QByteArray& row, int fieldIndex, const QString& value,
@@ -1290,7 +1304,8 @@ bool TableModel::saveDelimitedFile(const QString& path, QString* error,
     QString text;
     for (const QString& line : m_document.preambleLines)
         text += line + m_document.lineEnding;
-    text += m_document.headerRaw + m_document.lineEnding;
+    if (!m_document.headerRaw.isEmpty())
+        text += m_document.headerRaw + m_document.lineEnding;
 
     for (const QStringList& row : values) {
         QStringList padded = row;

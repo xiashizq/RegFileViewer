@@ -52,19 +52,28 @@ FilterPopup::FilterPopup(QWidget* parent)
     buttons->addWidget(cancelButton);
     layout->addLayout(buttons);
 
-    // “全选”条目与其余条目联动
+    // “全选”条目与其余条目联动（只作用于当前可见条目）
     connect(m_list, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         if (m_updatingSelectAll)
             return;
         if (item->data(Qt::UserRole).toString() == QLatin1String(kSelectAllTag)) {
             const bool checked = item->checkState() == Qt::Checked;
             m_updatingSelectAll = true;
-            for (int i = 1; i < m_list->count(); ++i)
-                m_list->item(i)->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+            for (int i = 1; i < m_list->count(); ++i) {
+                QListWidgetItem* entry = m_list->item(i);
+                if (entry->isHidden())
+                    continue;
+                entry->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+            }
             m_updatingSelectAll = false;
         } else {
             updateSelectAllState();
         }
+    });
+
+    // “文本筛选”输入框实时过滤下方清单的显示
+    connect(m_textEdit, &QLineEdit::textChanged, this, [this](const QString&) {
+        applyTextFilter();
     });
 
     connect(okButton, &QPushButton::clicked, this, [this]() {
@@ -119,6 +128,9 @@ void FilterPopup::setup(const QStringList& values, const QSet<QString>& checked,
     updateSelectAllState();
     m_updatingSelectAll = false;
 
+    // 依据预填的文本筛选条件先过滤一遍清单
+    applyTextFilter();
+
     // 高度随条目数量自适应，列表内部滚动
     const int rows = values.size() + 1;
     const int rowHeight = m_list->sizeHintForRow(0) > 0
@@ -128,20 +140,39 @@ void FilterPopup::setup(const QStringList& values, const QSet<QString>& checked,
     adjustSize();
 }
 
+/// 按文本筛选输入框的当前内容隐藏/显示清单条目（“(全选)”始终可见）。
+/// 隐藏条目的勾选状态保持不变，点“确定”时仍然生效。
+void FilterPopup::applyTextFilter()
+{
+    const QString text = m_textEdit->text().trimmed();
+    for (int i = 1; i < m_list->count(); ++i) {
+        QListWidgetItem* item = m_list->item(i);
+        const bool matched = text.isEmpty()
+                || item->text().contains(text, Qt::CaseInsensitive);
+        item->setHidden(!matched);
+    }
+    updateSelectAllState();
+}
+
 void FilterPopup::updateSelectAllState()
 {
     if (m_list->count() <= 1)
         return;
 
     int checkedCount = 0;
+    int visibleCount = 0;
     for (int i = 1; i < m_list->count(); ++i) {
-        if (m_list->item(i)->checkState() == Qt::Checked)
+        QListWidgetItem* item = m_list->item(i);
+        if (item->isHidden())
+            continue;
+        ++visibleCount;
+        if (item->checkState() == Qt::Checked)
             ++checkedCount;
     }
 
     QListWidgetItem* selectAll = m_list->item(0);
     const Qt::CheckState state = checkedCount == 0 ? Qt::Unchecked
-                                 : checkedCount == m_list->count() - 1
+                                 : visibleCount > 0 && checkedCount == visibleCount
                                  ? Qt::Checked : Qt::PartiallyChecked;
     if (selectAll->checkState() != state) {
         // 程序化更新同样要防止重入联动处理器

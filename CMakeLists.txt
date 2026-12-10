@@ -80,6 +80,8 @@ add_executable(RegFileViewer WIN32
     src/gui/mainwindow.h
     src/gui/choosedialog.cpp
     src/gui/choosedialog.h
+    src/gui/delimiterdialog.cpp
+    src/gui/delimiterdialog.h
     src/gui/datatable.cpp
     src/gui/datatable.h
     src/gui/filetyperefdialog.cpp
@@ -102,6 +104,30 @@ target_compile_definitions(RegFileViewer PRIVATE
 # 控制台自检程序，用于在没有界面的环境下验证解析结果
 add_executable(rfv_selftest tests/selftest.cpp)
 target_link_libraries(rfv_selftest PRIVATE rfv_core)
+
+# 临时 UI 验证工具：驱动 openFile 验证分隔符弹窗流程（offscreen 平台运行）
+add_executable(rfv_dialogtest
+    tests/dialogtest.cpp
+    src/gui/mainwindow.cpp
+    src/gui/mainwindow.h
+    src/gui/choosedialog.cpp
+    src/gui/choosedialog.h
+    src/gui/delimiterdialog.cpp
+    src/gui/delimiterdialog.h
+    src/gui/datatable.cpp
+    src/gui/datatable.h
+    src/gui/filetyperefdialog.cpp
+    src/gui/filetyperefdialog.h
+    src/gui/filterheader.cpp
+    src/gui/filterheader.h
+    src/gui/filterpopup.cpp
+    src/gui/filterpopup.h
+    src/gui/infopanel.cpp
+    src/gui/infopanel.h
+    src/gui/rowdetaildialog.cpp
+    src/gui/rowdetaildialog.h
+)
+target_link_libraries(rfv_dialogtest PRIVATE rfv_core Qt5::Widgets)
 
 # 构建完成后把 conf 目录复制到可执行文件旁边
 add_custom_command(TARGET RegFileViewer POST_BUILD

@@ -8,6 +8,7 @@ cmake_install.cmake
 *.ninja
 .ninja_deps
 .ninja_log
+dist/
 
 # IDE
 .vs/

@@ -74,17 +74,19 @@ int textFieldCount(const QStringList& fields)
 }
 
 /// 返回表头所在行（0 开始），找不到返回 -1。
-/// 表头必须满足：至少 2 列、包含文本列、下一非空行与表头列数一致，
-/// 且文本列数不少于下一行（数据行），避免把带字母代码的元数据行误认为表头。
-int findDelimitedHeader(const QStringList& lines, QStringList* headerFields)
+/// 表头必须满足：至少 2 列、包含文本列、且其后（允许中间隔 1~2 行列数
+/// 不同的说明/汇总行）存在列数一致的行；表头文本列数不少于该行的文本列数，
+/// 避免把带字母代码的元数据行误认为表头。
+int findDelimitedHeader(const QStringList& lines, QChar delimiter,
+                        QStringList* headerFields)
 {
     const int scanCount = qMin(lines.size(), 12);
     for (int i = 0; i < scanCount; ++i) {
         const QString line = lines.at(i);
-        if (!line.contains(QLatin1Char('|')))
+        if (!line.contains(delimiter))
             continue;
 
-        const QStringList fields = line.split(QLatin1Char('|'));
+        const QStringList fields = line.split(delimiter);
         if (fields.size() < 2)
             continue;
 
@@ -92,16 +94,25 @@ int findDelimitedHeader(const QStringList& lines, QStringList* headerFields)
         if (textFields == 0)
             continue;
 
-        int next = i + 1;
-        while (next < lines.size() && lines.at(next).trimmed().isEmpty())
-            ++next;
-        if (next >= lines.size())
+        // 表头之后应存在列数一致的行。允许中间隔最多 2 行列数不同的行
+        //（例如表头下的记录数/说明行），兼容“表头 + 汇总行 + 数据”结构，
+        // 否则这类文件的第一行表头会被跳过、误把数据行当成表头。
+        int matched = -1;
+        int checked = 0;
+        for (int next = i + 1; next < lines.size() && checked < 3; ++next) {
+            if (lines.at(next).trimmed().isEmpty())
+                continue;
+            ++checked;
+            if (lines.at(next).split(delimiter).size() == fields.size()) {
+                matched = next;
+                break;
+            }
+        }
+        if (matched < 0)
             continue;
 
-        const QStringList nextFields = lines.at(next).split(QLatin1Char('|'));
-        if (nextFields.size() != fields.size())
-            continue;
-        if (textFields < textFieldCount(nextFields))
+        const QStringList matchedFields = lines.at(matched).split(delimiter);
+        if (textFields < textFieldCount(matchedFields))
             continue;
 
         if (headerFields)
@@ -219,7 +230,8 @@ bool rfv::FileParser::probe(const QString& path, FileProbe& probe, QString* erro
         decodedLines.append(decodeText(lines.at(i), probe.encoding));
 
     QStringList delimitedHeader;
-    const int headerIndex = findDelimitedHeader(decodedLines, &delimitedHeader);
+    const int headerIndex = findDelimitedHeader(decodedLines, QLatin1Char('|'),
+                                                &delimitedHeader);
     if (headerIndex >= 0) {
         probe.isDelimited = true;
         probe.delimiter = QStringLiteral("|");
@@ -477,133 +489,285 @@ bool rfv::FileParser::parse(const QString& path, const InterfaceDefinition& defi
     return true;
 }
 
-bool rfv::FileParser::parseDelimited(const QString& path, Document& document, QString* error)
+namespace {
+
+/// 分隔符的展示文本（制表符显示为 Tab，便于提示信息阅读）
+QString delimiterDisplay(QChar delimiter)
+{
+    return delimiter == QLatin1Char('\t') ? QStringLiteral("Tab")
+                                          : QString(delimiter);
+}
+
+/// 分隔符文件读入后的中间结果
+struct DelimitedContent
+{
+    bool ok = false;
+    bool hasBom = false;
+    QString encoding;
+    QStringList lines;
+    QString lineEnding = QStringLiteral("\r\n");
+    bool endsWithNewline = true;
+};
+
+DelimitedContent readDelimitedContent(const QString& path, QString* error)
+{
+    DelimitedContent content;
+    const QByteArray raw = rfv::FileParser::readAllBytes(path);
+    if (raw.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("文件为空：%1").arg(path);
+        return content;
+    }
+
+    content.hasBom = raw.startsWith("\xEF\xBB\xBF");
+    QByteArray data = raw;
+    if (content.hasBom)
+        data.remove(0, 3);
+
+    content.encoding = detectTextEncoding(data);
+    const QString text = rfv::decodeText(data, content.encoding);
+    content.endsWithNewline = text.endsWith(QLatin1Char('\n'));
+
+    content.lineEnding = QStringLiteral("\r\n");
+    if (text.contains(QStringLiteral("\r\n")))
+        content.lineEnding = QStringLiteral("\r\n");
+    else if (text.contains(QLatin1Char('\n')))
+        content.lineEnding = QStringLiteral("\n");
+
+    content.lines = text.split(QLatin1Char('\n'));
+    for (QString& line : content.lines) {
+        if (line.endsWith(QLatin1Char('\r')))
+            line.chop(1);
+    }
+    if (content.endsWithNewline && !content.lines.isEmpty()
+            && content.lines.last().isEmpty())
+        content.lines.removeLast();
+
+    content.ok = true;
+    return content;
+}
+
+/// 自动识别表头行（0 开始）：严格规则 + 兜底（供兼容旧接口使用）
+int autoDetectHeaderRow(const QStringList& lines, QChar delim,
+                        QStringList* headerFields)
+{
+    int headerIndex = findDelimitedHeader(lines, delim, headerFields);
+    if (headerIndex >= 0)
+        return headerIndex;
+
+    // 严格规则识别不到表头时放宽：优先取第一行“像表头”的行
+    //（至少 2 列且含文本列）。纯数字/空列的控制行（如“0||1|8|0|0”）
+    // 不符合表头特征，跳过后继续找；实在没有才退回第一行含分隔符的行。
+    const int scanCount = qMin(lines.size(), 12);
+    int fallbackIndex = -1;
+    QStringList fallbackFields;
+    for (int i = 0; i < scanCount; ++i) {
+        if (!lines.at(i).contains(delim))
+            continue;
+        const QStringList fields = lines.at(i).split(delim);
+        if (fields.size() < 2)
+            continue;
+        if (fallbackIndex < 0) {
+            fallbackIndex = i;
+            fallbackFields = fields;
+        }
+        if (textFieldCount(fields) > 0) {
+            if (headerFields)
+                *headerFields = fields;
+            return i;
+        }
+    }
+    if (fallbackIndex >= 0 && headerFields)
+        *headerFields = fallbackFields;
+    return fallbackIndex;
+}
+
+} // namespace
+
+bool rfv::FileParser::parseDelimited(const QString& path, const QString& delimiter,
+                                     int headerRow, int dataBeginRow,
+                                     Document& document, QString* error)
 {
     QElapsedTimer timer;
     timer.start();
 
-    const QByteArray raw = readAllBytes(path);
-    if (raw.isEmpty()) {
+    // 分隔符必须为单个字符；空值退回竖线
+    QChar delim = QLatin1Char('|');
+    if (!delimiter.isEmpty())
+        delim = delimiter.at(0);
+
+    const DelimitedContent content = readDelimitedContent(path, error);
+    if (!content.ok)
+        return false;
+
+    const QStringList& lines = content.lines;
+    const int lineCount = lines.size();
+
+    // 规范化行号：headerRow<=0 表示无表头；数据起始行自动纠正到表头行之后
+    const bool noHeader = headerRow <= 0;
+    if (!noHeader && headerRow > lineCount) {
         if (error)
-            *error = QStringLiteral("文件为空：%1").arg(path);
+            *error = QStringLiteral("表头行号 %1 超出文件行数（共 %2 行）")
+                    .arg(headerRow).arg(lineCount);
+        return false;
+    }
+    int beginRow = qMax(1, dataBeginRow);
+    if (!noHeader && beginRow <= headerRow)
+        beginRow = headerRow + 1;
+    if (beginRow > lineCount) {
+        if (error)
+            *error = QStringLiteral("数据起始行 %1 超出文件行数（共 %2 行）")
+                    .arg(beginRow).arg(lineCount);
         return false;
     }
 
-    QByteArray data = raw;
-    const bool hasBom = data.startsWith("\xEF\xBB\xBF");
-    if (hasBom)
-        data.remove(0, 3);
-
-    const QString encoding = detectTextEncoding(data);
-    const QString text = decodeText(data, encoding);
+    QStringList headerFields;
+    if (!noHeader) {
+        headerFields = lines.at(headerRow - 1).split(delim);
+        if (headerFields.size() < 2) {
+            if (error)
+                *error = QStringLiteral("第 %1 行不包含分隔符“%2”，无法作为表头")
+                        .arg(headerRow).arg(delimiterDisplay(delim));
+            return false;
+        }
+    }
 
     Document out;
     out.filePath = path;
-    out.hasBom = hasBom;
-    out.endsWithNewline = text.endsWith(QLatin1Char('\n'));
+    out.hasBom = content.hasBom;
+    out.lineEnding = content.lineEnding;
+    out.endsWithNewline = content.endsWithNewline;
 
-    QString lineEnding = QStringLiteral("\r\n");
-    if (text.contains(QStringLiteral("\r\n")))
-        lineEnding = QStringLiteral("\r\n");
-    else if (text.contains(QLatin1Char('\n')))
-        lineEnding = QStringLiteral("\n");
-    out.lineEnding = lineEnding;
-
-    QStringList lines = text.split(QLatin1Char('\n'));
-    for (QString& line : lines) {
-        if (line.endsWith(QLatin1Char('\r')))
-            line.chop(1);
-    }
-    if (out.endsWithNewline && !lines.isEmpty() && lines.last().isEmpty())
-        lines.removeLast();
-
-    QStringList headerFields;
-    const int headerIndex = findDelimitedHeader(lines, &headerFields);
-    if (headerIndex < 0) {
-        if (error) {
-            *error = QStringLiteral("无法识别分隔符文件的表头（需要“元数据行 + 竖线表头 + 数据行”结构）");
-        }
-        return false;
-    }
+    const bool autoPipe = delim == QLatin1Char('|');
 
     InterfaceDefinition definition;
     definition.layout = Layout::Delimited;
     definition.configFile = QFileInfo(path).fileName();
     definition.section = definition.configFile;
-    definition.protocol = QStringLiteral("内部清算文件");
-    definition.encoding = encoding;
-    definition.delimiter = QStringLiteral("|");
-    definition.fieldCount = headerFields.size();
-    definition.dataBeginRow = headerIndex + 2;
+    definition.protocol = autoPipe ? QStringLiteral("内部清算文件")
+                                   : QStringLiteral("分隔符文本文件");
+    definition.encoding = content.encoding;
+    definition.delimiter = QString(delim);
     definition.describe = QFileInfo(path).completeBaseName();
     definition.rowLength = 0;
     definition.lengthType = 0;
-
-    for (int i = 0; i < headerFields.size(); ++i) {
-        FieldDefinition field;
-        field.index = i + 1;
-        field.nameCn = headerFields.at(i).trimmed();
-        if (field.nameCn.isEmpty())
-            field.nameCn = QStringLiteral("列%1").arg(i + 1);
-        field.nameEn = field.nameCn;
-        field.type = QLatin1Char('C');
-        field.length = 0;
-        field.decimals = 0;
-        field.offset = 0;
-        definition.fields.append(field);
-    }
+    definition.dataBeginRow = beginRow;
 
     // 文件名：机构_类型_业务_日期.txt
     const QStringList parts = QFileInfo(path).completeBaseName().split(QLatin1Char('_'));
     if (parts.size() >= 4) {
         out.senderCode = parts.at(0);
         definition.fileType = parts.at(1);
-        definition.describe = QStringLiteral("%1 内部清算文件").arg(parts.at(2));
+        definition.describe = autoPipe
+                ? QStringLiteral("%1 内部清算文件").arg(parts.at(2))
+                : QStringLiteral("%1 分隔符文件").arg(parts.at(2));
         if (parts.at(3).size() == 8)
             out.fileDate = parts.at(3);
     }
 
-    out.definition = definition;
-    out.preambleLines = lines.mid(0, headerIndex);
-    out.headerRaw = lines.at(headerIndex);
-    out.headerLines = out.preambleLines;
-    out.headerLines.append(out.headerRaw);
-
-    const int fieldCount = headerFields.size();
-    int truncatedLines = 0;
-    int firstTruncatedLine = 0;
-    for (int i = headerIndex + 1; i < lines.size(); ++i) {
+    // 数据区：从数据起始行起的每个非空行都读取为数据行（简化规则，
+    // 不再做表头猜测/文件尾判断，由用户通过表头行与数据起始行控制）
+    int maxColumns = 0;
+    for (int i = beginRow - 1; i < lineCount; ++i) {
         const QString line = lines.at(i);
-        if (line.isEmpty())
+        if (line.trimmed().isEmpty())
             continue;
-
-        QStringList fields = line.split(QLatin1Char('|'));
-        if (fields.size() < fieldCount) {
-            // 字段数不足的行按文件尾保留，避免丢失汇总行
-            out.tailLines.append(line);
-            continue;
-        }
-        if (fields.size() > fieldCount) {
-            // 多出的列解析时丢弃、保存时也不会写回，必须给出诊断提示避免数据无感丢失
-            if (truncatedLines == 0)
-                firstTruncatedLine = i + 1;
-            ++truncatedLines;
-            fields = fields.mid(0, fieldCount);
-        }
-
+        const QStringList fields = line.split(delim);
+        maxColumns = qMax(maxColumns, fields.size());
         out.values.append(fields);
         out.sourceLines.append(i + 1);
     }
 
-    if (truncatedLines > 0) {
-        out.warnings.append(QStringLiteral(
-            "有 %1 行的列数多于表头的 %2 列，超出部分已忽略"
-            "（首个在第 %3 行，保存后超出内容会丢失）")
-            .arg(truncatedLines).arg(fieldCount).arg(firstTruncatedLine));
+    if (out.values.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("数据区（从第 %1 行起）没有数据行").arg(beginRow);
+        return false;
     }
 
-    if (out.values.isEmpty())
-        out.warnings.append(QStringLiteral("文件中没有解析到数据行"));
+    int fieldCount = headerFields.size();
+
+    if (noHeader) {
+        // 无表头：列数取数据区最大列数，列名自动为“字段N”，短行缺失列显示为空
+        fieldCount = maxColumns;
+        for (int i = 0; i < maxColumns; ++i) {
+            FieldDefinition field;
+            field.index = i + 1;
+            field.nameCn = QStringLiteral("字段%1").arg(i + 1);
+            field.nameEn = field.nameCn;
+            field.type = QLatin1Char('C');
+            field.length = 0;
+            field.decimals = 0;
+            field.offset = 0;
+            definition.fields.append(field);
+        }
+    } else {
+        for (int i = 0; i < headerFields.size(); ++i) {
+            FieldDefinition field;
+            field.index = i + 1;
+            field.nameCn = headerFields.at(i).trimmed();
+            if (field.nameCn.isEmpty())
+                field.nameCn = QStringLiteral("列%1").arg(i + 1);
+            field.nameEn = field.nameCn;
+            field.type = QLatin1Char('C');
+            field.length = 0;
+            field.decimals = 0;
+            field.offset = 0;
+            definition.fields.append(field);
+        }
+
+        // 列数多于表头的行：超出部分丢弃并给出诊断提示
+        int truncatedLines = 0;
+        int firstTruncatedLine = 0;
+        for (int row = 0; row < out.values.size(); ++row) {
+            if (out.values.at(row).size() <= fieldCount)
+                continue;
+            if (truncatedLines == 0)
+                firstTruncatedLine = out.sourceLines.at(row);
+            ++truncatedLines;
+            out.values[row] = out.values.at(row).mid(0, fieldCount);
+        }
+        if (truncatedLines > 0) {
+            out.warnings.append(QStringLiteral(
+                "有 %1 行的列数多于表头的 %2 列，超出部分已忽略"
+                "（首个在第 %3 行，保存后超出内容会丢失）")
+                .arg(truncatedLines).arg(fieldCount).arg(firstTruncatedLine));
+        }
+
+        // 与表头行完全相同的行视为重复表头（部分系统会输出两行表头），
+        // 不作为数据行显示，并给出诊断提示
+        const QString headerTrimmed = lines.at(headerRow - 1).trimmed();
+        int duplicatedHeaders = 0;
+        int firstDuplicateLine = 0;
+        for (int row = out.values.size() - 1; row >= 0; --row) {
+            if (lines.at(out.sourceLines.at(row) - 1).trimmed() != headerTrimmed)
+                continue;
+            if (firstDuplicateLine == 0)
+                firstDuplicateLine = out.sourceLines.at(row);
+            ++duplicatedHeaders;
+            out.values.remove(row);
+            out.sourceLines.remove(row);
+        }
+        if (duplicatedHeaders > 0) {
+            out.warnings.append(QStringLiteral(
+                "有 %1 行与表头行完全相同，已按重复表头忽略"
+                "（首个在第 %2 行）")
+                .arg(duplicatedHeaders).arg(firstDuplicateLine));
+        }
+    }
+
+    definition.fieldCount = fieldCount;
+    out.definition = definition;
+
+    if (!noHeader) {
+        out.preambleLines = lines.mid(0, headerRow - 1);
+        out.headerRaw = lines.at(headerRow - 1);
+    } else {
+        out.preambleLines = lines.mid(0, beginRow - 1);
+        out.headerRaw.clear();
+    }
+    out.headerLines = out.preambleLines;
+    if (!out.headerRaw.isEmpty())
+        out.headerLines.append(out.headerRaw);
 
     out.declaredRecordCount = -1;
     out.sawEndMarker = false;
@@ -611,6 +775,40 @@ bool rfv::FileParser::parseDelimited(const QString& path, Document& document, QS
 
     document = out;
     return true;
+}
+
+bool rfv::FileParser::parseDelimited(const QString& path, Document& document,
+                                     QString* error)
+{
+    return parseDelimited(path, QStringLiteral("|"), document, error);
+}
+
+bool rfv::FileParser::parseDelimited(const QString& path, const QString& delimiter,
+                                     Document& document, QString* error,
+                                     bool presetHeader)
+{
+    if (presetHeader)
+        return parseDelimited(path, delimiter, 0, 1, document, error);
+
+    QChar delim = QLatin1Char('|');
+    if (!delimiter.isEmpty())
+        delim = delimiter.at(0);
+
+    const DelimitedContent content = readDelimitedContent(path, error);
+    if (!content.ok)
+        return false;
+
+    const int headerIndex = autoDetectHeaderRow(content.lines, delim, nullptr);
+    if (headerIndex < 0) {
+        if (error) {
+            *error = QStringLiteral("无法识别分隔符文件的表头（未找到包含分隔符“%1”"
+                                    "且可切分的表头行）")
+                    .arg(delimiterDisplay(delim));
+        }
+        return false;
+    }
+    return parseDelimited(path, delimiter, headerIndex + 1, headerIndex + 2,
+                          document, error);
 }
 
 QString rfv::Document::value(int row, int fieldIndex) const

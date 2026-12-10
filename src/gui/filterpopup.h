@@ -9,8 +9,8 @@ class QLineEdit;
 namespace rfv {
 
 /// Excel 式的列筛选悬浮弹窗：
-/// 上方为“文本筛选”输入框（包含匹配），中间为去重值勾选列表（含“全选”），
-/// 底部提供 清除筛选 / 确定 / 取消。
+/// 上方为“文本筛选”输入框（实时过滤下方清单的显示），中间为去重值勾选列表
+///（含“(全选)”，全选只作用于当前可见条目），底部提供 清除筛选 / 确定 / 取消。
 class FilterPopup : public QWidget
 {
     Q_OBJECT
@@ -29,6 +29,7 @@ signals:
     void clearRequested();
 
 private:
+    void applyTextFilter();
     void updateSelectAllState();
 
     QLineEdit* m_textEdit = nullptr;

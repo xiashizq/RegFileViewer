@@ -3,6 +3,7 @@
 #include "core/exporter.h"
 #include "gui/choosedialog.h"
 #include "gui/datatable.h"
+#include "gui/delimiterdialog.h"
 #include "gui/filetyperefdialog.h"
 #include "gui/filterheader.h"
 #include "gui/infopanel.h"
@@ -518,29 +519,6 @@ void MainWindow::openFile(const QString& path, bool forceChoose)
         return;
     }
 
-    // 内部清算等竖线分隔文件：直接在当前窗口打开
-    if (probe.isDelimited) {
-        if (!maybeSaveChanges())
-            return;
-
-        Document document;
-        QApplication::setOverrideCursor(Qt::WaitCursor);
-        const bool ok = FileParser::parseDelimited(absolutePath, document, &error);
-        QApplication::restoreOverrideCursor();
-        if (!ok) {
-            QMessageBox::critical(this, QStringLiteral("解析失败"), error);
-            return;
-        }
-
-        showDelimitedDocument(std::move(document));
-        addRecentFile(absolutePath);
-        QSettings().setValue(QStringLiteral("lastDir"),
-                             QFileInfo(absolutePath).absolutePath());
-        statusBar()->showMessage(
-            QStringLiteral("已打开：%1").arg(QFileInfo(absolutePath).fileName()), 5000);
-        return;
-    }
-
     if (!maybeSaveChanges())
         return;
 
@@ -571,7 +549,52 @@ void MainWindow::openFile(const QString& path, bool forceChoose)
         }
     }
 
-    if (forceChoose || candidates.isEmpty()) {
+    // 未被 ini 配置识别的文件一律弹分隔符选择窗（预设 + 自定义 + 无表头选项），
+    // 包括自动识别为竖线分隔的内部清算文件——自动识别结果仅作为预填值。
+    if (!forceChoose && !probe.isOfd
+            && (candidates.isEmpty() || probe.isDelimited)) {
+        DelimiterDialog delimiterDialog(probe, this);
+        const int result = delimiterDialog.exec();
+        if (result != QDialog::Accepted)
+            return;
+
+        if (delimiterDialog.mode() == DelimiterDialog::Mode::Delimiter) {
+            const QString delimiter = delimiterDialog.delimiter();
+            const int headerRow = delimiterDialog.headerRow();
+            const int dataBeginRow = delimiterDialog.dataBeginRow();
+            if (!delimiter.isEmpty())
+                QSettings().setValue(QStringLiteral("lastDelimiter"), delimiter);
+
+            Document document;
+            QApplication::setOverrideCursor(Qt::WaitCursor);
+            const bool ok = FileParser::parseDelimited(absolutePath, delimiter,
+                                                       headerRow, dataBeginRow,
+                                                       document, &error);
+            QApplication::restoreOverrideCursor();
+            if (!ok) {
+                QMessageBox::critical(this, QStringLiteral("解析失败"), error);
+                return;
+            }
+
+            showDelimitedDocument(std::move(document));
+            addRecentFile(absolutePath);
+            QSettings().setValue(QStringLiteral("lastDir"),
+                                 QFileInfo(absolutePath).absolutePath());
+            statusBar()->showMessage(
+                QStringLiteral("已按分隔符“%1”打开：%2")
+                    .arg(delimiter == QStringLiteral("\t")
+                             ? QStringLiteral("Tab") : delimiter,
+                         QFileInfo(absolutePath).fileName()), 5000);
+            return;
+        }
+        // Mode::Definitions：按定长配置方案继续
+        candidates = allDefinitionsFor(false);
+        if (candidates.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("缺少解析配置"),
+                QStringLiteral("conf 目录中没有可用的定长解析配置。"));
+            return;
+        }
+    } else if (forceChoose || candidates.isEmpty()) {
         if (!forceChoose) {
             QMessageBox::information(this, QStringLiteral("无法自动识别"),
                 QStringLiteral("未能自动识别该文件的解析方案。\n\n"
@@ -625,7 +648,7 @@ void MainWindow::showDelimitedDocument(Document document)
 
     // 分隔符文件没有预设解析方案可选
     m_chooseAction->setEnabled(false);
-    m_chooseAction->setToolTip(QStringLiteral("内部清算文件不支持重新选择解析方案"));
+    m_chooseAction->setToolTip(QStringLiteral("分隔符文件不支持重新选择解析方案"));
 }
 
 QList<InterfaceDefinition> MainWindow::allDefinitionsFor(bool ofd) const
