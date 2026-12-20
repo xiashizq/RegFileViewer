@@ -1,12 +1,23 @@
 name: release
 
-# 手动执行：GitHub 仓库 → Actions → release → Run workflow
-# 发版时先改下面 env 里的 RFV_VERSION，再触发即可
+# 触发方式：
+#   1. 手动执行：GitHub 仓库 → Actions → release → Run workflow（可填写版本 tag）
+#   2. 推送 v* 标签：git tag v1.0.0 && git push origin v1.0.0
+# 两个平台构建完成后，统一把 Windows / Linux 压缩包发布到 GitHub Releases。
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本 tag（例如 v1.0.0）'
+        required: true
+        default: 'v1.0.0'
+        type: string
+  push:
+    tags:
+      - 'v*'
 
 env:
-  RFV_VERSION: v1.0.0
+  RFV_VERSION: ${{ inputs.version || github.ref_name }}
 
 permissions:
   contents: write   # 创建 Release 需要
@@ -90,10 +101,165 @@ jobs:
           name: RegFileViewer-${{ env.RFV_VERSION }}-win64
           path: RegFileViewer-*-win64.zip
 
-      # 在当前 commit 上创建 GitHub Release 并附上 zip 包（不要求先打 tag）
+  linux:
+    name: Linux x64 (Qt 5.15)
+    # 使用较旧的 Ubuntu 构建，生成的二进制对更新版本的 glibc 兼容性更好
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            libgl1-mesa-dev \
+            libxkbcommon-x11-0 \
+            libxcb-xinerama0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-image0 \
+            libxcb-keysyms1 \
+            libxcb-render-util0 \
+            libxcb-shape0 \
+            libfontconfig1 \
+            libfreetype6
+
+      - name: Install Qt 5.15.2
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '5.15.2'
+          host: 'linux'
+          target: 'desktop'
+          arch: 'gcc_64'
+          cache: true
+
+      - name: Configure (CMake + Ninja)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="$QT_ROOT_DIR"
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run selftest
+        working-directory: build
+        run: ./rfv_selftest
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          stage="package/RegFileViewer-${RFV_VERSION}-linux-x64"
+          mkdir -p "$stage/lib" \
+                   "$stage/plugins/platforms" \
+                   "$stage/plugins/xcbglintegrations" \
+                   "$stage/plugins/imageformats" \
+                   "$stage/plugins/platforminputcontexts"
+
+          cp build/RegFileViewer build/rfv_selftest "$stage/"
+          cp -r build/conf "$stage/conf"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+
+          # 复制 Qt 插件
+          cp -L "$QT_ROOT_DIR/plugins/platforms/libqxcb.so" "$stage/plugins/platforms/"
+          cp -L "$QT_ROOT_DIR/plugins/platforms/libqoffscreen.so" "$stage/plugins/platforms/" 2>/dev/null || true
+          for plugin in "$QT_ROOT_DIR"/plugins/xcbglintegrations/*.so; do
+            [ -e "$plugin" ] && cp -L "$plugin" "$stage/plugins/xcbglintegrations/"
+          done
+          for plugin in "$QT_ROOT_DIR"/plugins/imageformats/*.so; do
+            [ -e "$plugin" ] && cp -L "$plugin" "$stage/plugins/imageformats/"
+          done
+          for plugin in "$QT_ROOT_DIR"/plugins/platforminputcontexts/*.so; do
+            [ -e "$plugin" ] && cp -L "$plugin" "$stage/plugins/platforminputcontexts/"
+          done
+
+          # 递归收集可执行文件与插件依赖的 Qt 运行库
+          declare -A seen=()
+          queue=("$stage/RegFileViewer" "$stage/rfv_selftest")
+          while IFS= read -r plugin; do
+            queue+=("$plugin")
+          done < <(find "$stage/plugins" -name '*.so')
+
+          while [ ${#queue[@]} -gt 0 ]; do
+            f="${queue[0]}"
+            queue=("${queue[@]:1}")
+            [ -f "$f" ] || continue
+            while IFS= read -r resolved; do
+              [ -n "$resolved" ] || continue
+              [ -n "${seen[$resolved]:-}" ] && continue
+              seen["$resolved"]=1
+              case "$resolved" in
+                "$QT_ROOT_DIR"/*|*libicu*.so*)
+                  dest="$stage/lib/$(basename "$resolved")"
+                  cp -L "$resolved" "$dest"
+                  queue+=("$dest")
+                  ;;
+                "$stage"/*)
+                  queue+=("$resolved")
+                  ;;
+              esac
+            done < <(LD_LIBRARY_PATH="$QT_ROOT_DIR/lib:$stage/lib" ldd "$f" 2>/dev/null | awk '/=> \// {print $3}')
+          done
+
+          # 让程序从包内 lib / plugins 目录加载 Qt
+          cat > "$stage/qt.conf" <<'EOF'
+          [Paths]
+          Prefix = .
+          Libraries = lib
+          Plugins = plugins
+          EOF
+
+          # 启动脚本：设置 LD_LIBRARY_PATH 后启动主程序
+          cat > "$stage/RegFileViewer.sh" <<'EOF'
+          #!/bin/sh
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$DIR/RegFileViewer" "$@"
+          EOF
+          chmod +x "$stage/RegFileViewer.sh"
+
+          # 关键运行库缺失则直接失败
+          for so in libQt5Core.so.5 libQt5Gui.so.5 libQt5Widgets.so.5; do
+            [ -e "$stage/lib/$so" ] || { echo "打包缺少 Qt 运行库：$so" >&2; exit 1; }
+          done
+          [ -e "$stage/plugins/platforms/libqxcb.so" ] || { echo "打包缺少平台插件 libqxcb.so" >&2; exit 1; }
+
+          tar -C package -czf "RegFileViewer-${RFV_VERSION}-linux-x64.tar.gz" "RegFileViewer-${RFV_VERSION}-linux-x64"
+          find "$stage" -maxdepth 3 | sort
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RegFileViewer-${{ env.RFV_VERSION }}-linux-x64
+          path: RegFileViewer-*-linux-x64.tar.gz
+
+  # 等 Windows 与 Linux 都构建成功后，统一创建一个 Release 并附上两个压缩包
+  release:
+    name: Create GitHub Release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: RegFileViewer-${{ env.RFV_VERSION }}-win64
+          path: dist
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: RegFileViewer-${{ env.RFV_VERSION }}-linux-x64
+          path: dist
+
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RFV_VERSION }}
-          files: RegFileViewer-*-win64.zip
+          files: |
+            dist/*.zip
+            dist/*.tar.gz
           generate_release_notes: true
